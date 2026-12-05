@@ -1,11 +1,17 @@
 import { audit } from "./audit.js";
 
 type Run = (releaseAgent: () => void, signal: AbortSignal) => Promise<void>;
+type Job = { route: string; workspace: string; run: Run };
+type ActiveJob = { controller: AbortController; phase: "running" | "delivering" };
+export type WaitReason = "topic" | "checkout" | "capacity";
+type Submission =
+  | { status: "started" | "full" }
+  | { status: "queued"; reason: WaitReason };
 
 /** Separate the server's agent slots from each topic's delivery ordering. */
 export class ForumQueue {
-  private readonly waiting: { route: string; workspace: string; run: Run }[] = [];
-  private readonly active = new Map<string, AbortController>();
+  private readonly waiting: Job[] = [];
+  private readonly active = new Map<string, ActiveJob>();
   private readonly workspaces = new Set<string>();
   private agents = 0;
 
@@ -13,6 +19,22 @@ export class ForumQueue {
 
   busy(route: string): boolean {
     return this.active.has(route) || this.waiting.some(job => job.route === route);
+  }
+
+  status(route: string) {
+    const active = this.active.get(route);
+    const waiting = this.waiting.filter(job => job.route === route);
+    return {
+      phase: active?.phase,
+      waiting: waiting.length,
+      reason: waiting[0] && this.waitReason(waiting[0]),
+    };
+  }
+
+  private waitReason(job: Job): WaitReason {
+    if (this.active.has(job.route)) return "topic";
+    if (this.workspaces.has(job.workspace)) return "checkout";
+    return "capacity";
   }
 
   cancel(route: string): number {
@@ -24,20 +46,22 @@ export class ForumQueue {
         removed++;
       }
     }
-    const active = this.active.get(route);
-    if (active && !active.signal.aborted) {
-      active.abort();
+    const controller = this.active.get(route)?.controller;
+    if (controller && !controller.signal.aborted) {
+      controller.abort();
       removed++;
     }
     return removed;
   }
 
-  submit(route: string, workspace: string, run: Run): boolean {
-    if (this.waiting.length >= this.maxWaiting) return false;
-    this.waiting.push({ route, workspace, run });
+  submit(route: string, workspace: string, run: Run): Submission {
+    if (this.waiting.length >= this.maxWaiting) return { status: "full" };
+    const job = { route, workspace, run };
+    this.waiting.push(job);
     audit("forum.job_queued", { route });
     this.drain();
-    return true;
+    if (this.waiting.includes(job)) return { status: "queued", reason: this.waitReason(job) };
+    return { status: "started" };
   }
 
   private drain(): void {
@@ -47,13 +71,15 @@ export class ForumQueue {
       if (index < 0) return;
       const [job] = this.waiting.splice(index, 1);
       const controller = new AbortController();
-      this.active.set(job.route, controller);
+      const active: ActiveJob = { controller, phase: "running" };
+      this.active.set(job.route, active);
       this.workspaces.add(job.workspace);
       this.agents++;
       let held = true;
       const releaseAgent = () => {
         if (!held) return;
         held = false;
+        active.phase = "delivering";
         this.workspaces.delete(job.workspace);
         this.agents--;
         this.drain();

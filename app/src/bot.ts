@@ -1,4 +1,5 @@
 import { recoverDeliveries } from "./delivery.js";
+import { audit } from "./audit.js";
 import { Bot, InlineKeyboard, type Context } from "grammy";
 import { existsSync } from "fs";
 import { dirname, join } from "node:path";
@@ -12,7 +13,7 @@ import { setInstanceId } from "./state.js";
 import { ProjectScope } from "./project-scope.js";
 import { sendProjectFile } from "./send-file.js";
 import { transcribeAudio } from "./transcription.js";
-import { ForumQueue } from "./forum-queue.js";
+import { ForumQueue, type WaitReason } from "./forum-queue.js";
 import { installForumTelegramLimiter } from "./forum-telegram.js";
 
 /**
@@ -79,6 +80,12 @@ function describeEffort(value: string): EffortChoice {
   return { value, label: known?.label ?? value, desc: known?.desc ?? "" };
 }
 
+const FORUM_WAIT: Record<WaitReason, string> = {
+  topic: "жду завершения предыдущего запроса в этой теме",
+  checkout: "жду, пока освободится общий рабочий каталог",
+  capacity: "жду свободного слота Codex",
+};
+
 export async function createBot(config: Config, bot = new Bot(config.telegramBotToken)): Promise<Bot> {
   // До всего остального: состояние этого инстанса не должно смешаться с чужим.
   setInstanceId(config.instance);
@@ -118,7 +125,8 @@ export async function createBot(config: Config, bot = new Bot(config.telegramBot
   const submit = async (ctx: Context, task: (agentFinished?: () => void, signal?: AbortSignal) => Promise<void>) => {
     if (!queue) return task();
     const project = bridgeFor(ctx).projectPath;
-    const accepted = queue.submit(routeKey(ctx), workspaceOf(project), async (release, signal) => {
+    const route = routeKey(ctx);
+    const result = queue.submit(route, workspaceOf(project), async (release, signal) => {
       if (signal.aborted) return;
       try {
         await task(topicContext.has(ctx) ? release : undefined, signal);
@@ -129,7 +137,21 @@ export async function createBot(config: Config, bot = new Bot(config.telegramBot
         await ctx.reply("Обработка запроса прервалась. Проверь результат перед повтором.");
       }
     });
-    if (!accepted) await ctx.reply("Очередь заполнена. Пришли запрос позже.");
+    if (result.status === "started") return;
+    const notice = result.status === "queued"
+      ? `⏳ Запрос принят в очередь. Пока ${FORUM_WAIT[result.reason]}.`
+      : "Очередь заполнена. Пришли запрос позже.";
+    try {
+      const msg = ctx.msg;
+      await ctx.reply(notice, msg ? {
+        reply_parameters: { message_id: msg.message_id, allow_sending_without_reply: true },
+      } : undefined);
+      audit("forum.queue_receipt", { route, status: result.status,
+        ...(result.status === "queued" ? { reason: result.reason } : {}) });
+    } catch (err) {
+      audit("forum.queue_receipt_failed", { route, status: result.status,
+        errorType: err instanceof Error ? err.name : "UnknownError" });
+    }
   };
   const prompt = (
     ctx: Context, text: string, images?: { data: string; mediaType: string }[],
@@ -241,9 +263,18 @@ export async function createBot(config: Config, bot = new Bot(config.telegramBot
       : "none (will start on next message)";
     const modelInfo = bridge.model || "default";
     const effortInfo = bridge.effort || "default";
+    const queued = queue ? queue.status(routeKey(ctx)) : undefined;
+    const task = queued?.phase === "running" ? "задача выполняется"
+      : queued?.phase === "delivering" ? "доставляю ответ"
+      : bridge.busy ? "задача выполняется"
+      : queued?.waiting ? "задача ожидает запуска" : "свободно";
+    const queueInfo = queued
+      ? `\nСостояние — ${task}` + (queued.reason
+        ? `\nВ очереди — ${queued.waiting}. Пока ${FORUM_WAIT[queued.reason]}.` : "")
+      : "";
     await ctx.reply(
       `Provider: \`${config.provider}\`\nProject: \`${bridge.projectPath}\`\nSession: ${sessionInfo}\nModel: \`${modelInfo}\`\nEffort: \`${effortInfo}\`` +
-        (queue ? `\nTask: ${busy(ctx) ? "in progress or queued" : "idle"}` : ""),
+        queueInfo,
       { parse_mode: "Markdown" }
     );
   });
