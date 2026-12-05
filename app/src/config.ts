@@ -6,6 +6,12 @@ import { ProjectScope } from "./project-scope.js";
 
 export type Provider = "codex" | "claude";
 
+export interface ForumConfig {
+  chatId: number;
+  maxConcurrent: number;
+  topics: ReadonlyMap<number, { projectPath: string; resumeLegacy: boolean }>;
+}
+
 export interface Config {
   /** Имя инстанса — оно же выбирает весь блок настроек. */
   instance: string;
@@ -16,6 +22,7 @@ export interface Config {
   projectPath: string;
   allowedProjectRoot?: string;
   provider: Provider;
+  forum?: ForumConfig;
   codex: {
     sandboxMode: "read-only" | "workspace-write" | "danger-full-access";
     approvalPolicy: "never" | "on-request" | "on-failure" | "untrusted";
@@ -82,6 +89,44 @@ function oneOf<T extends string>(
   return text as T;
 }
 
+function parseForum(
+  raw: unknown, path: string, instance: string, provider: Provider,
+  defaultProject: string, root?: string,
+): ForumConfig | undefined {
+  if (raw === undefined) return;
+  if (provider !== "codex" || !root) fail(path, instance, "forum требует Codex и allowedProjectRoot");
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) fail(path, instance, "некорректный блок forum");
+  const { chatId, maxConcurrent = 2, topics } = raw as Record<string, unknown>;
+  if (typeof chatId !== "number" || !Number.isSafeInteger(chatId) || chatId >= 0) {
+    fail(path, instance, "forum.chatId должен быть отрицательным целым числом");
+  }
+  if (typeof maxConcurrent !== "number" || !Number.isSafeInteger(maxConcurrent) || maxConcurrent < 1) {
+    fail(path, instance, "forum.maxConcurrent должен быть положительным целым числом");
+  }
+  if (!topics || typeof topics !== "object" || Array.isArray(topics) || !Object.keys(topics).length) {
+    fail(path, instance, "forum.topics должен содержать хотя бы одну рабочую тему");
+  }
+  const scope = new ProjectScope(root);
+  const parsed = new Map<number, { projectPath: string; resumeLegacy: boolean }>();
+  let resumes = 0;
+  for (const [id, topic] of Object.entries(topics)) {
+    const topicId = Number(id);
+    if (!/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(topicId) || topicId >= 2 ** 31 ||
+        !topic || typeof topic !== "object" || Array.isArray(topic)) {
+      fail(path, instance, "некорректная запись forum.topics");
+    }
+    const project = topic.projectPath ?? defaultProject;
+    if (typeof project !== "string" || !isAbsolute(project)) fail(path, instance, "для темы нужен абсолютный projectPath");
+    if (topic.resumeLegacy !== undefined && typeof topic.resumeLegacy !== "boolean") {
+      fail(path, instance, "resumeLegacy должен быть логическим значением");
+    }
+    const resumeLegacy = topic.resumeLegacy === true;
+    if (resumeLegacy && ++resumes > 1) fail(path, instance, "существующую сессию можно перенести только в одну тему");
+    parsed.set(topicId, { projectPath: scope.directory(project), resumeLegacy });
+  }
+  return { chatId, maxConcurrent, topics: parsed };
+}
+
 /**
  * Читает настройки одного инстанса.
  *
@@ -133,6 +178,7 @@ export function loadConfig(instance: string): Config {
   const codex = block.codex ?? {};
   const allowedProjectRoot = block.allowedProjectRoot === undefined ? undefined : new ProjectScope(String(block.allowedProjectRoot)).root;
   if (allowedProjectRoot) new ProjectScope(allowedProjectRoot).directory(projectPath);
+  const provider = oneOf(block.provider, ["codex", "claude"] as const, "codex", "provider", path, instance);
 
   return {
     instance,
@@ -141,7 +187,8 @@ export function loadConfig(instance: string): Config {
     allowedUserIds: parseAllowedUserIds(bot.allowedUserIds, path, instance),
     projectPath,
     allowedProjectRoot,
-    provider: oneOf(block.provider, ["codex", "claude"] as const, "codex", "provider", path, instance),
+    provider,
+    forum: parseForum(block.forum, path, instance, provider, projectPath, allowedProjectRoot),
     codex: {
       sandboxMode: oneOf(
         codex.sandboxMode,

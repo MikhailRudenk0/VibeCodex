@@ -13,6 +13,11 @@ const MAX_MESSAGE_LENGTH = 3800; // Leave room for formatting overhead under 409
 // so keep this free of Markdown markup — otherwise underscores/asterisks show literally.
 const PROGRESS_SUFFIX = "\n\n⏳ in progress…";
 
+interface StreamerOptions {
+  messageThreadId?: number;
+  bufferProgress?: boolean;
+}
+
 export class Streamer {
   private api: Api<RawApi>;
   private chatId: number;
@@ -34,14 +39,34 @@ export class Streamer {
   /** Nothing may be sent before this moment; set from Telegram's retry_after. */
   private nextCallAt = 0;
   private lastCallSucceeded = false;
+  private lastCallMarkdownRejected = false;
 
-  constructor(api: Api<RawApi>, chatId: number, initialMessageId?: number) {
+  constructor(
+    api: Api<RawApi>, chatId: number, initialMessageId?: number,
+    private readonly options: StreamerOptions = {},
+  ) {
     this.api = api;
     this.chatId = chatId;
     // If an acknowledgment message was already sent, reuse it: the first
     // streamed chunk edits that message in place instead of sending a new one.
-    this.messageId = initialMessageId ?? null;
-    if (this.messageId) rememberDelivery(this.chatId, this.messageId, "");
+    if (initialMessageId !== undefined) this.useAcknowledgment(initialMessageId);
+  }
+
+  /** An acknowledgment can be delivered while Codex is already running. */
+  useAcknowledgment(messageId: number): void {
+    this.messageId = messageId;
+    rememberDelivery(this.chatId, messageId, this.text);
+  }
+
+  private get destination(): { message_thread_id?: number } {
+    const id = this.options.messageThreadId;
+    return id === undefined ? {} : { message_thread_id: id };
+  }
+
+  private sendText(text: string) {
+    return this.options.messageThreadId === undefined
+      ? this.api.sendMessage(this.chatId, text)
+      : this.api.sendMessage(this.chatId, text, this.destination);
   }
 
   /**
@@ -51,6 +76,7 @@ export class Streamer {
    */
   private async call<T>(label: string, fn: () => Promise<T>): Promise<T | null> {
     this.lastCallSucceeded = false;
+    this.lastCallMarkdownRejected = false;
     for (let attempt = 0; attempt < 3; attempt++) {
       const wait = this.nextCallAt - Date.now();
       if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
@@ -61,10 +87,14 @@ export class Streamer {
         audit("telegram.ok", { operation: label, messageId: this.messageId, attempt });
         return result;
       } catch (err: any) {
+        this.lastCallMarkdownRejected = err?.error_code === 400 &&
+          /parse entities|unsupported (start|end) tag/i.test(err.description ?? "");
         const retryAfter = err?.parameters?.retry_after;
         audit("telegram.error", { operation: label, messageId: this.messageId,
           code: err?.error_code, errorType: err?.name, retryAfter, attempt });
         if (typeof retryAfter === "number") {
+          // In forum mode the group API transformer already waits and retries.
+          if (this.options.bufferProgress) return null;
           this.nextCallAt = Date.now() + (retryAfter + 1) * 1000;
           this.editInterval = Math.min(this.editInterval * 2, MAX_EDIT_INTERVAL_MS);
           continue;
@@ -93,6 +123,9 @@ export class Streamer {
     if (this.finalized) return;
     this.text += delta;
     if (this.messageId) rememberDelivery(this.chatId, this.messageId, this.text);
+    // The group-wide limiter already protects final edits. Keep intermediate
+    // deltas in memory so topic traffic cannot block another Codex turn.
+    if (this.options.bufferProgress) return;
 
     // Split into multiple messages while text exceeds max.
     // Uses a while loop to handle cases where a single delta (e.g. a huge
@@ -192,7 +225,7 @@ export class Streamer {
   /** Send a completed plain-text chunk (no progress suffix, no Markdown) */
   private async sendPlainChunk(text: string): Promise<void> {
     const msg = await this.call("Failed to send plain chunk", () =>
-      this.api.sendMessage(this.chatId, text)
+      this.sendText(text)
     );
     if (msg) this.sentMessages.push(msg.message_id);
   }
@@ -201,7 +234,7 @@ export class Streamer {
   private async sendInitial(): Promise<void> {
     const content = this.text || "...";
     const msg = await this.call("Failed to send message", () =>
-      this.api.sendMessage(this.chatId, content + PROGRESS_SUFFIX)
+      this.sendText(content + PROGRESS_SUFFIX)
     );
     if (msg) {
       this.messageId = msg.message_id;
@@ -245,7 +278,7 @@ export class Streamer {
     await this.call("Final edit", () =>
       this.api.editMessageText(this.chatId, messageId, text, { parse_mode: "Markdown" })
     );
-    if (!this.lastCallSucceeded) {
+    if (!this.lastCallSucceeded && (!this.options.bufferProgress || this.lastCallMarkdownRejected)) {
       await this.call("Final edit (plain)", () =>
         this.api.editMessageText(this.chatId, messageId, text)
       );
@@ -258,15 +291,18 @@ export class Streamer {
   /** Send a new message directly with Markdown (used in finalize when no messageId yet) */
   private async sendWithMarkdown(content: string): Promise<void> {
     const formatted = await this.call("Markdown send", () =>
-      this.api.sendMessage(this.chatId, content, { parse_mode: "Markdown" })
+      this.api.sendMessage(this.chatId, content, { ...this.destination, parse_mode: "Markdown" })
     );
     if (formatted) {
-      this.messageId = formatted.message_id;
+      this.sentMessages.push(formatted.message_id);
       return;
     }
+    // A transport failure can mean Telegram sent the message but lost the
+    // reply. Sending new text in that case can duplicate a forum chunk.
+    if (this.options.bufferProgress && !this.lastCallMarkdownRejected) return;
     const plain = await this.call("Failed to send message", () =>
-      this.api.sendMessage(this.chatId, content)
+      this.sendText(content)
     );
-    if (plain) this.messageId = plain.message_id;
+    if (plain) this.sentMessages.push(plain.message_id);
   }
 }

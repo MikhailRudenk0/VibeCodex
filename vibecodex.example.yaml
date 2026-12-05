@@ -12,6 +12,14 @@ instances:
       username: ИмяБотаБезСобачки
       allowedUserIds: [11111111, 22222222]
     projectPath: /home/myuser/pignity/management
+    # Optional forum mode. Requires provider: codex and allowedProjectRoot.
+    # allowedProjectRoot: /home/myuser/pignity
+    # forum:
+    #   chatId: -1001234567890
+    #   maxConcurrent: 2
+    #   topics:
+    #     1: { resumeLegacy: true }
+    #     12: { projectPath: /home/myuser/pignity/projects/example }
     provider: codex          # codex | claude
     codex:
       sandboxMode: danger-full-access   # read-only | workspace-write | danger-full-access

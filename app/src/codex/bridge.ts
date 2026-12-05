@@ -1,13 +1,13 @@
 import { audit } from "../audit.js";
 import type { Api, RawApi } from "grammy";
-import { writeFile, readFile, mkdir, unlink } from "fs/promises";
+import { writeFile, readFile, mkdir, rename, unlink } from "fs/promises";
 import { existsSync } from "fs";
-import { join } from "path";
+import { dirname, join } from "path";
 import { tmpdir } from "os";
 import { Streamer } from "../streamer.js";
 import type { ProjectInfo } from "../projects.js";
 import { AppServer, type AppServerNotification } from "./app-server.js";
-import { stateDir, stateFile } from "../state.js";
+import { stateFile } from "../state.js";
 import { ProjectScope } from "../project-scope.js";
 import { SEND_FILE_TOOL, FILE_DELIVERY_INSTRUCTIONS, sendProjectFile, toolResult, type ToolResult } from "../send-file.js";
 import { FileGateway } from "../file-gateway.js";
@@ -33,6 +33,7 @@ export interface CodexBridgeOptions {
   toolNotices?: boolean;
   allowedProjectRoot?: string;
   fileDeliveryMcp?: boolean;
+  stateScope?: string;
 }
 
 interface QueuedMessage {
@@ -48,6 +49,13 @@ interface SavedState {
   projectPath: string;
   model?: string;
   effort?: CodexEffort;
+}
+
+function codexStatePath(stateScope?: string): string {
+  const legacy = stateFile("state-codex");
+  if (stateScope === undefined) return legacy;
+  if (!/^[A-Za-z0-9_-]{1,120}$/.test(stateScope)) throw new Error("Invalid Codex state scope");
+  return join(legacy + ".d", stateScope + ".json");
 }
 
 // turn/start takes a structured policy; thread/start takes the plain mode string.
@@ -66,9 +74,19 @@ export class CodexBridge {
 
   private readonly api: Api<RawApi>;
   private readonly server: AppServer;
-  private readonly options: Required<Omit<CodexBridgeOptions, "allowedProjectRoot">>;
+  private readonly options: Required<Omit<CodexBridgeOptions, "allowedProjectRoot" | "stateScope">>;
+  private readonly scoped: boolean;
+  private readonly statePath: string;
+  private stateWrite: Promise<void> = Promise.resolve();
+  private metadataRequests = 0;
   private readonly scope?: ProjectScope;
-  private activeDelivery: { chatId: number; cwd: string; messageThreadId?: number; controller: AbortController } | null = null;
+  private activeDelivery: {
+    chatId: number;
+    cwd: string;
+    messageThreadId?: number;
+    controller: AbortController;
+    forumTurn: boolean;
+  } | null = null;
   private fileGateway?: FileGateway;
   private fileGatewayKey = "";
   private fileGatewayContext?: { chatId: number; cwd: string; messageThreadId?: number };
@@ -79,6 +97,9 @@ export class CodexBridge {
   private cachedModels: ModelChoice[] = [];
   private modelEfforts = new Map<string, string[]>();
   private isProcessing = false;
+  private stopRequested = false;
+  private interruptSent = false;
+  private agentTerminal = false;
   private pendingMessage: QueuedMessage | null = null;
 
   private currentStreamer: Streamer | null = null;
@@ -113,6 +134,8 @@ export class CodexBridge {
 
   constructor(api: Api<RawApi>, projectPath?: string, options: CodexBridgeOptions = {}) {
     this.api = api;
+    this.scoped = options.stateScope !== undefined;
+    this.statePath = codexStatePath(options.stateScope);
     this.projectPath = projectPath || process.cwd();
     if (options.allowedProjectRoot) {
       this.scope = new ProjectScope(options.allowedProjectRoot);
@@ -161,24 +184,35 @@ export class CodexBridge {
 
   // ---------------------------------------------------------------- state
 
-  static async loadState(): Promise<SavedState | null> {
+  static async loadState(stateScope?: string): Promise<SavedState | null> {
+    const path = codexStatePath(stateScope);
     try {
-      const data = JSON.parse(await readFile(stateFile("state-codex"), "utf-8"));
+      const data = JSON.parse(await readFile(path, "utf-8"));
       if (data.projectPath) return data;
     } catch {}
     return null;
   }
 
-  saveState(): void {
+  saveState(): Promise<void> {
     const data = JSON.stringify({
       sessionId: this.sessionId,
       projectPath: this.projectPath,
       model: this.model,
       effort: this.effort,
     });
-    mkdir(stateDir(), { recursive: true })
-      .then(() => writeFile(stateFile("state-codex"), data))
-      .catch(() => {});
+    const write = this.stateWrite.then(async () => {
+      await mkdir(dirname(this.statePath), { recursive: true, mode: 0o700 });
+      const temporaryPath = this.statePath + "." + randomUUID() + ".tmp";
+      try {
+        await writeFile(temporaryPath, data, { mode: 0o600, flag: "wx" });
+        await rename(temporaryPath, this.statePath);
+      } catch (error) {
+        await unlink(temporaryPath).catch(() => {});
+        throw error;
+      }
+    });
+    this.stateWrite = write.catch(error => audit("state.write_failed", { errorType: (error as Error).name }));
+    return write;
   }
 
   clearSession(): void {
@@ -188,6 +222,20 @@ export class CodexBridge {
 
   // ------------------------------------------------------------- projects
 
+  /** Metadata commands may spawn a server without starting a turn. */
+  private async requestMetadata(method: string, params: Record<string, any>): Promise<any> {
+    this.metadataRequests++;
+    try { return await this.server.request(method, params); }
+    finally {
+      this.metadataRequests--;
+      if (!this.isProcessing) this.closeIdleServer();
+    }
+  }
+
+  private closeIdleServer(): void {
+    if (this.scoped && this.metadataRequests === 0) this.server.close();
+  }
+
   /**
    * Codex has no per-project folders on disk the way Claude Code does, so the
    * project list is derived from recent threads grouped by working directory.
@@ -195,7 +243,7 @@ export class CodexBridge {
   async listProjects(): Promise<ProjectInfo[]> {
     let threads: any[];
     try {
-      const result = await this.server.request("thread/list", { limit: 100 });
+      const result = await this.requestMetadata("thread/list", { limit: 100 });
       threads = result?.data ?? [];
     } catch {
       return [];
@@ -227,7 +275,7 @@ export class CodexBridge {
   async resumeLatestSession(): Promise<string | undefined> {
     try {
       if (this.scope) this.projectPath = this.scope.directory(this.projectPath);
-      const result = await this.server.request("thread/list", { limit: 100 });
+      const result = await this.requestMetadata("thread/list", { limit: 100 });
       const match = (result?.data ?? [])
         .filter((thread: any) => {
           if (!this.scope) return thread?.cwd === this.projectPath;
@@ -248,7 +296,7 @@ export class CodexBridge {
     // /model must discover newly released models in a long-lived bot. Keep the
     // previous catalog only as a fallback when the read-only RPC is unavailable.
     try {
-      const result = await this.server.request("model/list", { limit: 100 });
+      const result = await this.requestMetadata("model/list", { limit: 100 });
       const available = (result?.data ?? []).filter((model: any) => !model.hidden);
       this.modelEfforts.clear();
       for (const model of available) {
@@ -311,28 +359,65 @@ export class CodexBridge {
   }
 
   async stop(): Promise<boolean> {
-    if (!this.isProcessing || !this.sessionId || !this.currentTurnId) return false;
+    if (!this.isProcessing) return false;
+    if (this.activeDelivery?.forumTurn) {
+      if (this.agentTerminal) return false;
+      if (this.stopRequested) return true;
+      this.stopRequested = true;
+      this.activeDelivery.controller.abort();
+      this.queueAppend("\n\n⛔ Остановлено");
+      void this.interruptForumTurn();
+      return true;
+    }
+
+    if (!this.sessionId || !this.currentTurnId) return false;
+    const turnId = this.currentTurnId;
     this.activeDelivery?.controller.abort();
     try {
       await this.server.request("turn/interrupt", {
         threadId: this.sessionId,
-        turnId: this.currentTurnId,
+        turnId,
       });
-    } catch {
-      // Already finished — fall through and close the message anyway.
+    } catch { /* Turn may already have finished. */ }
+    if (this.currentTurnId === turnId) {
+      this.queueAppend("\n\n⛔ Остановлено");
+      this.finishTurn?.();
     }
-    this.queueAppend("\n\n⛔ Остановлено");
-    this.finishTurn?.();
     return true;
+  }
+
+  private async interruptForumTurn(): Promise<void> {
+    const turnId = this.currentTurnId;
+    const finish = this.finishTurn;
+    if (!this.stopRequested || this.interruptSent || !this.sessionId || !turnId || !finish) return;
+    this.interruptSent = true;
+    try {
+      await this.server.request("turn/interrupt", { threadId: this.sessionId, turnId });
+    } catch {
+      if (this.currentTurnId !== turnId || this.finishTurn !== finish) return;
+      // Interrupt outcome is uncertain; stop the server before freeing its slot.
+      this.server.close();
+      finish();
+    }
   }
 
   async sendMessage(
     chatId: number,
     text: string,
     images?: { data: string; mediaType: string }[],
-    messageThreadId?: number
+    messageThreadId?: number,
+    onAgentFinished?: () => void,
   ): Promise<void> {
+    const forumTurn = onAgentFinished !== undefined;
+    const notifyAgentFinished = () => {
+      try { onAgentFinished?.(); }
+      catch (error) { audit("turn.agent_finished_callback_failed", { errorType: (error as Error).name }); }
+    };
     if (this.isProcessing) {
+      if (forumTurn) {
+        notifyAgentFinished();
+        throw new Error("The topic already has an active turn");
+      }
       const hadPending = this.pendingMessage !== null;
       audit("turn.queued", { chatId, replaced: hadPending });
       this.pendingMessage = { chatId, text, images, messageThreadId };
@@ -340,15 +425,20 @@ export class CodexBridge {
         chatId,
         hadPending
           ? "⏳ Заменил предыдущее ожидающее сообщение. Приступлю, когда закончу текущее."
-          : "⏳ Принял. Приступлю, когда закончу текущее."
+          : "⏳ Принял. Приступлю, когда закончу текущее.",
+        messageThreadId === undefined ? undefined : { message_thread_id: messageThreadId },
       );
       return;
     }
 
-    this.prepareFileConnection(chatId, messageThreadId);
-    audit("turn.accepted", { chatId, chars: text.length, threadId: this.sessionId });
+    try { this.prepareFileConnection(chatId, messageThreadId); }
+    catch (error) { notifyAgentFinished(); throw error; }
+    audit("turn.accepted", { chatId, messageThreadId, chars: text.length, threadId: this.sessionId });
     this.isProcessing = true;
-    this.activeDelivery = { chatId, cwd: this.projectPath, messageThreadId, controller: new AbortController() };
+    this.stopRequested = false;
+    this.interruptSent = false;
+    this.agentTerminal = false;
+    this.activeDelivery = { chatId, cwd: this.projectPath, messageThreadId, controller: new AbortController(), forumTurn };
     this.toolCalls.clear();
     this.lastUsage = null;
     this.turnError = null;
@@ -357,21 +447,39 @@ export class CodexBridge {
     this.finishedTurnIds.clear();
     this.appendChain = Promise.resolve();
 
-    let ackMessageId: number | undefined;
-    try {
-      const ack = await this.api.sendMessage(chatId, "⏳ Взял в работу…");
-      ackMessageId = ack.message_id;
-    } catch {
-      // Streamer sends its own first message if the ack failed.
-    }
-
-    const streamer = new Streamer(this.api, chatId, ackMessageId);
+    const streamer = new Streamer(this.api, chatId, undefined, { messageThreadId, bufferProgress: forumTurn });
     this.currentStreamer = streamer;
+    const acknowledgment = (async () => {
+      try {
+        const ack = await this.api.sendMessage(
+          chatId, "⏳ Взял в работу…",
+          messageThreadId === undefined ? undefined : { message_thread_id: messageThreadId },
+        );
+        streamer.useAcknowledgment(ack.message_id);
+      } catch {
+        // Streamer sends a new message if the acknowledgment failed.
+      }
+    })();
     const tempImages: string[] = [];
     let statusLine: string | undefined;
+    let released = false;
+    const releaseAgent = async () => {
+      if (!forumTurn || released) return;
+      released = true;
+      this.agentTerminal = true;
+      this.activeDelivery?.controller.abort();
+      // Faults and interruptions can leave a local file upload in flight.
+      await Promise.allSettled(this.toolCalls.values());
+      await this.stateWrite;
+      this.closeIdleServer();
+      audit("turn.agent_finished", { chatId, messageThreadId, threadId: this.sessionId, turnId: this.currentTurnId });
+      notifyAgentFinished();
+    };
 
     try {
+      if (!forumTurn) await acknowledgment;
       await this.ensureThread();
+      if (this.stopRequested) return;
 
       const input: Record<string, any>[] = [];
       if (text) input.push({ type: "text", text });
@@ -381,9 +489,11 @@ export class CodexBridge {
         input.push({ type: "localImage", path });
       }
       if (input.length === 0) input.push({ type: "text", text: "" });
+      if (this.stopRequested) return;
 
       const turnEnded = new Promise<void>((resolve) => {
         this.finishTurn = () => {
+          this.agentTerminal = true;
           this.finishTurn = null;
           resolve();
         };
@@ -403,6 +513,7 @@ export class CodexBridge {
       if (this.currentTurnId && this.finishedTurnIds.has(this.currentTurnId)) {
         this.finishTurn?.();
       }
+      if (forumTurn) void this.interruptForumTurn();
 
       this.armIdleWatchdog();
       this.reconciliationTimer = setInterval(() => {
@@ -428,15 +539,19 @@ export class CodexBridge {
       if (this.turnError) this.queueAppend(`\n\nError: ${this.turnError}`);
       statusLine = this.buildStatusLine();
     } catch (err: any) {
+      // A timed-out turn/start can have started execution on the server.
+      if (forumTurn) this.server.close();
       this.queueAppend(`\n\nBridge error: ${err?.message || err}`);
     } finally {
       this.clearIdleWatchdog();
       if (this.reconciliationTimer) clearInterval(this.reconciliationTimer);
       this.reconciliationTimer = null;
       this.finishTurn = null;
+      await releaseAgent();
       // Drain queued appends before closing the message, or the tail is lost.
       audit("turn.finalizing", { threadId: this.sessionId, turnId: this.currentTurnId });
       try {
+        await acknowledgment;
         await this.appendChain.catch(() => {});
         await streamer.finalize(statusLine);
       } catch (err) {
@@ -448,6 +563,7 @@ export class CodexBridge {
       this.activeDelivery?.controller.abort();
       this.activeDelivery = null;
       this.isProcessing = false;
+      this.closeIdleServer();
       for (const path of tempImages) await unlink(path).catch(() => {});
 
       const next = this.pendingMessage;
@@ -586,7 +702,10 @@ export class CodexBridge {
 
     switch (method) {
       case "turn/started": {
-        if (this.isProcessing && this.finishTurn) this.currentTurnId = params.turn?.id ?? params.turnId;
+        if (this.isProcessing && this.finishTurn) {
+          this.currentTurnId = params.turn?.id ?? params.turnId;
+          if (this.activeDelivery?.forumTurn) void this.interruptForumTurn();
+        }
         return;
       }
       case "item/agentMessage/delta": {
@@ -649,7 +768,7 @@ export class CodexBridge {
         this.turnError = params.error?.message ?? "unknown error";
         // willRetry means Codex handles it internally and keeps streaming;
         // finishing here would finalize the message and lose the retried output.
-        if (!params.willRetry) this.finishTurn?.();
+        if (!params.willRetry && !this.activeDelivery?.forumTurn) this.finishTurn?.();
         return;
       }
 
@@ -682,7 +801,10 @@ export class CodexBridge {
       const turn = result?.thread?.turns?.find((t: any) => t.id === turnId);
       audit("turn.reconcile", { threadId, turnId, status: turn?.status,
         itemCount: turn?.items?.length });
-      if (!turn || !["completed", "failed"].includes(turn.status)) return;
+      if (!turn || !(
+        ["completed", "failed"].includes(turn.status) ||
+        (this.activeDelivery?.forumTurn && this.stopRequested && turn.status === "interrupted")
+      )) return;
       // Replay complete agent items through the same per-item deduplication path.
       for (const item of turn.items ?? []) {
         if (item.type === "agentMessage") this.handleNotification({
@@ -701,10 +823,12 @@ export class CodexBridge {
   private armIdleWatchdog(): void {
     this.clearIdleWatchdog();
     this.idleTimer = setTimeout(() => {
-      if (!this.finishTurn) return;
+      const finish = this.finishTurn;
+      if (!finish) return;
       audit("turn.idle_timeout", { threadId: this.sessionId, turnId: this.currentTurnId });
+      if (this.activeDelivery?.forumTurn) this.server.close();
       this.turnError = "Codex молчит 15 минут — ход прерван";
-      this.finishTurn();
+      finish();
     }, 15 * 60_000);
   }
 

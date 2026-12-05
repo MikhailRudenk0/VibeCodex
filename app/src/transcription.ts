@@ -15,6 +15,7 @@ interface TranscriptionOptions {
   durationSeconds?: number;
   scriptPath?: string;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 export function transcribeAudio(audioPath: string, options: TranscriptionOptions = {}): Promise<string> {
@@ -28,7 +29,7 @@ export function transcribeAudio(audioPath: string, options: TranscriptionOptions
     return Promise.reject(new Error("Не установлен скрипт распознавания scripts/transcribe.sh."));
   }
   return new Promise((resolve, reject) => {
-    execFile(script, [audioPath], { timeout, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
+    execFile(script, [audioPath], { timeout, maxBuffer: 1024 * 1024, signal: options.signal }, (error, stdout, stderr) => {
       if (error) {
         if (error.killed && error.signal === "SIGTERM") {
           reject(new Error(`Распознавание превысило лимит ${Math.ceil(timeout / 1000)} с` +

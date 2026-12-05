@@ -44,4 +44,13 @@ console.log(`VibeCodex instance "${config.instance}" running (provider: ${config
 console.log(`Project: ${config.projectPath}`);
 
 audit("process.ready", { instance: config.instance });
+let pollingReady = false;
+bot.api.config.use(async (prev, method, payload, signal) => {
+  const result = await prev(method, payload, signal);
+  if (!pollingReady && method === "getUpdates" && result.ok) {
+    pollingReady = true;
+    audit("process.polling_ready", { instance: config.instance });
+  }
+  return result;
+});
 bot.start();
