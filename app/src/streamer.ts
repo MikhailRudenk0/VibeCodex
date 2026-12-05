@@ -1,4 +1,6 @@
 import type { Api, RawApi } from "grammy";
+import { audit } from "./audit.js";
+import { rememberDelivery, forgetDelivery } from "./delivery.js";
 
 // Telegram throttles a bot to roughly one write per second per chat. Codex emits
 // hundreds of deltas per answer, so a 300 ms cadence sat far above that limit and
@@ -31,6 +33,7 @@ export class Streamer {
   private editInterval = EDIT_INTERVAL_MS;
   /** Nothing may be sent before this moment; set from Telegram's retry_after. */
   private nextCallAt = 0;
+  private lastCallSucceeded = false;
 
   constructor(api: Api<RawApi>, chatId: number, initialMessageId?: number) {
     this.api = api;
@@ -38,6 +41,7 @@ export class Streamer {
     // If an acknowledgment message was already sent, reuse it: the first
     // streamed chunk edits that message in place instead of sending a new one.
     this.messageId = initialMessageId ?? null;
+    if (this.messageId) rememberDelivery(this.chatId, this.messageId, "");
   }
 
   /**
@@ -46,21 +50,30 @@ export class Streamer {
    * immediately — one 429 turned into hundreds and the reply never appeared.
    */
   private async call<T>(label: string, fn: () => Promise<T>): Promise<T | null> {
+    this.lastCallSucceeded = false;
     for (let attempt = 0; attempt < 3; attempt++) {
       const wait = this.nextCallAt - Date.now();
       if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
 
       try {
-        return await fn();
+        const result = await fn();
+        this.lastCallSucceeded = true;
+        audit("telegram.ok", { operation: label, messageId: this.messageId, attempt });
+        return result;
       } catch (err: any) {
         const retryAfter = err?.parameters?.retry_after;
+        audit("telegram.error", { operation: label, messageId: this.messageId,
+          code: err?.error_code, errorType: err?.name, retryAfter, attempt });
         if (typeof retryAfter === "number") {
           this.nextCallAt = Date.now() + (retryAfter + 1) * 1000;
           this.editInterval = Math.min(this.editInterval * 2, MAX_EDIT_INTERVAL_MS);
           continue;
         }
         // Editing a message to its current text is a no-op, not a failure.
-        if (/message is not modified/i.test(String(err?.description ?? err))) return null;
+        if (/message is not modified/i.test(String(err?.description ?? err))) {
+          this.lastCallSucceeded = true;
+          return null;
+        }
         console.error(`${label}: ${err?.description ?? err}`);
         return null;
       }
@@ -79,6 +92,7 @@ export class Streamer {
   async append(delta: string): Promise<void> {
     if (this.finalized) return;
     this.text += delta;
+    if (this.messageId) rememberDelivery(this.chatId, this.messageId, this.text);
 
     // Split into multiple messages while text exceeds max.
     // Uses a while loop to handle cases where a single delta (e.g. a huge
@@ -113,6 +127,7 @@ export class Streamer {
   async finalize(statusLine?: string): Promise<void> {
     if (this.finalized) return;
     this.finalized = true;
+    audit("delivery.finalize_start", { messageId: this.messageId, chars: this.text.length });
 
     if (this.editTimer) {
       clearTimeout(this.editTimer);
@@ -190,6 +205,7 @@ export class Streamer {
     );
     if (msg) {
       this.messageId = msg.message_id;
+      rememberDelivery(this.chatId, this.messageId, this.text);
       this.lastEditTime = Date.now();
     }
   }
@@ -208,7 +224,7 @@ export class Streamer {
 
   /** Edit message with plain text + progress indicator (during streaming) */
   private async flushEdit(): Promise<void> {
-    if (!this.messageId || !this.text) return;
+    if (this.finalized || !this.messageId || !this.text) return;
     // Intermediate frames are disposable: if one is lost the next carries the
     // same text plus more. Only the closing edit has to land.
     const messageId = this.messageId;
@@ -225,19 +241,18 @@ export class Streamer {
     const messageId = this.messageId;
     const text = this.text;
 
-    try {
-      await this.call("Final edit", () =>
-        this.api.editMessageText(this.chatId, messageId, text, { parse_mode: "Markdown" })
-      );
-    } finally {
-      this.lastEditTime = Date.now();
-    }
-
-    // Markdown may be rejected mid-token; the plain-text pass is what guarantees
-    // the progress suffix is gone, so it runs whenever the first one did not land.
-    await this.call("Final edit (plain)", () =>
-      this.api.editMessageText(this.chatId, messageId, text)
+    rememberDelivery(this.chatId, messageId, text);
+    await this.call("Final edit", () =>
+      this.api.editMessageText(this.chatId, messageId, text, { parse_mode: "Markdown" })
     );
+    if (!this.lastCallSucceeded) {
+      await this.call("Final edit (plain)", () =>
+        this.api.editMessageText(this.chatId, messageId, text)
+      );
+    }
+    this.lastEditTime = Date.now();
+    audit("delivery.final_edit", { messageId, delivered: this.lastCallSucceeded, chars: text.length });
+    if (this.lastCallSucceeded) forgetDelivery(this.chatId, messageId);
   }
 
   /** Send a new message directly with Markdown (used in finalize when no messageId yet) */

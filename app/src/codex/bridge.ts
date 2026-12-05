@@ -97,6 +97,8 @@ export class CodexBridge {
   private appendChain: Promise<void> = Promise.resolve();
   /** Everything streamed during this turn, used to avoid echoing a message twice. */
   private streamedThisTurn = "";
+  private reconciliationTimer: ReturnType<typeof setInterval> | null = null;
+  private reconciling = false;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   /** Model/effort actually in force, reported by the server — may differ from the override. */
   private effectiveModel: string | undefined;
@@ -403,13 +405,34 @@ export class CodexBridge {
       }
 
       this.armIdleWatchdog();
+      this.reconciliationTimer = setInterval(() => {
+        void this.reconcileTurn().catch(err => audit("turn.reconcile_error", { errorType: err.name }));
+      }, 10_000);
       await turnEnded;
+      // Completion can arrive without the final item/deltas. Verify durable text
+      // before closing Telegram even when the lifecycle notification did arrive.
+      try {
+        const snapshot = await this.server.request("thread/read", {
+          threadId: this.sessionId, includeTurns: true,
+        });
+        const ended = snapshot?.thread?.turns?.find((t: any) => t.id === this.currentTurnId);
+        audit("turn.final_snapshot", { turnId: this.currentTurnId, status: ended?.status,
+          itemCount: ended?.items?.length });
+        for (const item of ended?.items ?? []) {
+          if (item.type === "agentMessage") this.handleNotification({
+            method: "item/completed", params: { threadId: this.sessionId, item },
+          });
+        }
+      } catch (err) { audit("turn.final_snapshot_failed", { errorType: (err as Error).name }); }
+
       if (this.turnError) this.queueAppend(`\n\nError: ${this.turnError}`);
       statusLine = this.buildStatusLine();
     } catch (err: any) {
       this.queueAppend(`\n\nBridge error: ${err?.message || err}`);
     } finally {
       this.clearIdleWatchdog();
+      if (this.reconciliationTimer) clearInterval(this.reconciliationTimer);
+      this.reconciliationTimer = null;
       this.finishTurn = null;
       // Drain queued appends before closing the message, or the tail is lost.
       audit("turn.finalizing", { threadId: this.sessionId, turnId: this.currentTurnId });
@@ -645,6 +668,30 @@ export class CodexBridge {
         return;
       }
     }
+  }
+
+  /** Recover a terminal turn whose notification or final deltas were lost. */
+  private async reconcileTurn(): Promise<void> {
+    if (this.reconciling || !this.sessionId || !this.currentTurnId || !this.finishTurn) return;
+    const threadId = this.sessionId;
+    const turnId = this.currentTurnId;
+    this.reconciling = true;
+    try {
+      const result = await this.server.request("thread/read", { threadId, includeTurns: true });
+      if (threadId !== this.sessionId || turnId !== this.currentTurnId || !this.finishTurn) return;
+      const turn = result?.thread?.turns?.find((t: any) => t.id === turnId);
+      audit("turn.reconcile", { threadId, turnId, status: turn?.status,
+        itemCount: turn?.items?.length });
+      if (!turn || !["completed", "failed"].includes(turn.status)) return;
+      // Replay complete agent items through the same per-item deduplication path.
+      for (const item of turn.items ?? []) {
+        if (item.type === "agentMessage") this.handleNotification({
+          method: "item/completed", params: { threadId, turnId, item },
+        });
+      }
+      audit("turn.recovered", { threadId, turnId, status: turn.status });
+      this.handleNotification({ method: "turn/completed", params: { threadId, turn } });
+    } finally { this.reconciling = false; }
   }
 
   /**

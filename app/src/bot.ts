@@ -1,3 +1,4 @@
+import { recoverDeliveries } from "./delivery.js";
 import { Bot, InlineKeyboard, type Context } from "grammy";
 import { existsSync } from "fs";
 import { writeFile, unlink } from "fs/promises";
@@ -77,6 +78,7 @@ export async function createBot(config: Config): Promise<Bot> {
       `а токен принадлежит @${me.username}. Проверьте bot.token в настройках.`
     );
   }
+  await recoverDeliveries(bot.api);
   console.log(`Instance "${config.instance}" → @${me.username}, project ${config.projectPath}`);
 
   const bridge: AgentBridge =
@@ -399,11 +401,12 @@ export async function createBot(config: Config): Promise<Bot> {
 
     // Download the .oga file to a temp location
     const url = `https://api.telegram.org/file/bot${config.telegramBotToken}/${file.file_path}`;
-    const response = await fetch(url);
-    const buffer = Buffer.from(await response.arrayBuffer());
     const tmpPath = `/tmp/vibeide-voice-${Date.now()}.oga`;
 
     try {
+      const response = await fetch(url, { signal: AbortSignal.timeout(30_000) });
+      if (!response.ok) throw new Error(`скачивание аудио: HTTP ${response.status}`);
+      const buffer = Buffer.from(await response.arrayBuffer());
       await writeFile(tmpPath, buffer);
 
       // Local transcription; PyAV decodes OGG/Opus directly

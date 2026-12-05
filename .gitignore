@@ -28,3 +28,5 @@ bin/
 # Runtime scripts (local)
 run-*.sh
 restart.sh
+
+.voice-venv/

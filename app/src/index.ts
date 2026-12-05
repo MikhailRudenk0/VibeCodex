@@ -1,3 +1,4 @@
+import { audit } from "./audit.js";
 import { loadConfig, listInstances } from "./config.js";
 import { createBot } from "./bot.js";
 
@@ -31,6 +32,7 @@ try {
 
 // Graceful shutdown
 const shutdown = () => {
+  audit("process.shutdown");
   console.log("\nShutting down...");
   bot.stop();
   process.exit(0);
@@ -41,4 +43,5 @@ process.on("SIGTERM", shutdown);
 console.log(`VibeCodex instance "${config.instance}" running (provider: ${config.provider}).`);
 console.log(`Project: ${config.projectPath}`);
 
+audit("process.ready", { instance: config.instance });
 bot.start();

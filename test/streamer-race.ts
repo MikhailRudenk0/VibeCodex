@@ -8,7 +8,8 @@
  *
  * Run: npx tsx test/streamer-race.ts
  */
-import { Streamer } from "../app/src/streamer.js";
+process.env.STREAM_EDIT_INTERVAL_MS = "50";
+const { Streamer } = await import("../app/src/streamer.js");
 
 const applied: string[] = [];
 let editCount = 0;
