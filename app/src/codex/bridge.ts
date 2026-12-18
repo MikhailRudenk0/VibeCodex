@@ -447,7 +447,7 @@ export class CodexBridge {
     this.finishedTurnIds.clear();
     this.appendChain = Promise.resolve();
 
-    const streamer = new Streamer(this.api, chatId, undefined, { messageThreadId, bufferProgress: forumTurn });
+    const streamer = new Streamer(this.api, chatId, undefined, { messageThreadId, forumMode: forumTurn });
     this.currentStreamer = streamer;
     const acknowledgment = (async () => {
       try {

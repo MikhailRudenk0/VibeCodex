@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Api, InputFile, type Transformer } from "grammy";
-import { installForumTelegramLimiter } from "../app/src/forum-telegram.js";
+import { installForumTelegramLimiter, tryEditForumProgress } from "../app/src/forum-telegram.js";
 
 const forum = -100123;
 const timing = { writeGapMs: 12, messageGapMs: 100, retryBufferMs: 60 };
@@ -62,6 +62,38 @@ async function sharedFloodCooldown() {
   assert(seen[1] - seen[0] >= timing.retryBufferMs - 1, "a different topic waits for the shared cooldown");
 }
 
+async function progressUsesIdleSlots() {
+  const seen: string[] = [];
+  const api = fakeApi((_method, payload) => {
+    seen.push(payload.text);
+    assert.equal(Object.getOwnPropertySymbols(payload).length, 0);
+    return success;
+  });
+  installForumTelegramLimiter(api, forum, timing);
+
+  assert.equal(await tryEditForumProgress(api, forum, 1, "preview"), true);
+  const pending = api.editMessageText(forum, 1, "final edit");
+  assert.equal(await tryEditForumProgress(api, forum, 2, "outdated preview"), false);
+  await pending;
+  assert.deepEqual(seen, ["preview", "final edit"]);
+}
+
+async function progressFloodDefersToDelivery() {
+  const seen: { text: string; at: number }[] = [];
+  const api = fakeApi((_method, payload) => {
+    seen.push({ text: payload.text, at: performance.now() });
+    return seen.length === 1 ? flood : success;
+  });
+  installForumTelegramLimiter(api, forum, timing);
+
+  assert.equal(await tryEditForumProgress(api, forum, 1, "preview"), false);
+  const pending = api.editMessageText(forum, 1, "final edit");
+  assert.equal(await tryEditForumProgress(api, forum, 2, "other preview"), false);
+  await pending;
+  assert.deepEqual(seen.map(call => call.text), ["preview", "final edit"]);
+  assert(seen[1].at - seen[0].at >= timing.retryBufferMs - 1);
+}
+
 async function abortAndUncertainDelivery() {
   let releaseUpload!: () => void;
   const uploadPending = new Promise<void>(resolve => { releaseUpload = resolve; });
@@ -96,8 +128,10 @@ async function abortAndUncertainDelivery() {
 try {
   await pacingAcrossContexts();
   await sharedFloodCooldown();
+  await progressUsesIdleSlots();
+  await progressFloodDefersToDelivery();
   await abortAndUncertainDelivery();
-  console.log("forum Telegram pacing, shared retry cooldown and cancellation passed");
+  console.log("forum Telegram pacing, progress priority, shared retry cooldown and cancellation passed");
 } finally {
   rmSync(state, { recursive: true, force: true });
 }

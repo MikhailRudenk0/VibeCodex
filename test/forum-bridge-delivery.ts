@@ -113,14 +113,14 @@ try {
   await bridge.getSupportedModels();
   assert.equal(closedServers, beforeModelPicker + 1, "The model picker leaves no idle server");
 
-  const output = new Streamer(api, chatId, 101, { messageThreadId: topicId, bufferProgress: true });
+  const output = new Streamer(api, chatId, 101, { messageThreadId: topicId, forumMode: true });
   await output.append("Сохранённый фрагмент");
   const pending = JSON.parse(await readFile(join(stateFile("pending-delivery"), `${chatId}-101.json`), "utf-8"));
   assert.equal(pending.text, "Сохранённый фрагмент");
   await output.finalize();
 
   const begin = sends.length;
-  const streamer = new Streamer(api, chatId, undefined, { messageThreadId: topicId, bufferProgress: true });
+  const streamer = new Streamer(api, chatId, undefined, { messageThreadId: topicId, forumMode: true });
   const longAnswer = "а".repeat(9000);
   await streamer.append(longAnswer);
   assert.equal(sends.length, begin);
@@ -133,11 +133,39 @@ try {
     { error_code: 429, parameters: { retry_after: 90 } }]) {
     let attempts = 0;
     const failing = { async sendMessage() { attempts++; throw error; } } as any;
-    const missing = new Streamer(failing, chatId, undefined, { messageThreadId: topicId, bufferProgress: true });
+    const missing = new Streamer(failing, chatId, undefined, { messageThreadId: topicId, forumMode: true });
     await missing.append("Ответ");
     await missing.finalize();
     assert.equal(attempts, 1, "The caller does not repeat a new send with an unknown result or exhausted group retries");
   }
+
+  const previewStarted = deferred<void>();
+  const previewDelivery = deferred<true>();
+  const progressWrites: Array<{ id: number; text: string; markdown: boolean }> = [];
+  const progressApi = {
+    async sendMessage() { assert.fail("Progress must reuse the acknowledgment"); },
+    async editMessageText(_chat: number, id: number, text: string, options?: { parse_mode?: string }) {
+      const markdown = options?.parse_mode === "Markdown";
+      progressWrites.push({ id, text, markdown });
+      if (markdown) return true;
+      previewStarted.resolve();
+      return previewDelivery.promise;
+    },
+  } as any;
+  const live = new Streamer(progressApi, chatId, undefined, { messageThreadId: topicId, forumMode: true });
+  await live.append("Проверяю журнал. ");
+  assert.equal(progressWrites.length, 0);
+  live.useAcknowledgment(109);
+  await previewStarted.promise;
+  assert.match(progressWrites[0].text, /^Проверяю журнал.*in progress/s);
+  for (const fragment of ["Нашёл причину. ", "Готово."]) await live.append(fragment);
+  const finishLive = live.finalize();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(progressWrites.length, 1, "The final edit waits for the in-flight preview");
+  previewDelivery.resolve(true);
+  await finishLive;
+  assert.deepEqual(progressWrites.slice(1), [{ id: 109, text: "Проверяю журнал. Нашёл причину. Готово.", markdown: true }]);
+
   const stopApi = {
     async sendMessage() { return { message_id: 501 }; },
     async editMessageText() { return true; },

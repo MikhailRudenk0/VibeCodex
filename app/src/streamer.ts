@@ -1,11 +1,13 @@
 import type { Api, RawApi } from "grammy";
 import { audit } from "./audit.js";
 import { rememberDelivery, forgetDelivery } from "./delivery.js";
+import { tryEditForumProgress } from "./forum-telegram.js";
 
 // Telegram throttles a bot to roughly one write per second per chat. Codex emits
 // hundreds of deltas per answer, so a 300 ms cadence sat far above that limit and
 // earned 429s with retry_after up to 19 s.
 const EDIT_INTERVAL_MS = Number(process.env.STREAM_EDIT_INTERVAL_MS) || 900;
+const FORUM_EDIT_INTERVAL_MS = 12_000;
 /** Upper bound for the adaptive backoff applied after a rate limit. */
 const MAX_EDIT_INTERVAL_MS = 8000;
 const MAX_MESSAGE_LENGTH = 3800; // Leave room for formatting overhead under 4096 limit
@@ -15,7 +17,7 @@ const PROGRESS_SUFFIX = "\n\n⏳ in progress…";
 
 interface StreamerOptions {
   messageThreadId?: number;
-  bufferProgress?: boolean;
+  forumMode?: boolean;
 }
 
 export class Streamer {
@@ -40,6 +42,8 @@ export class Streamer {
   private nextCallAt = 0;
   private lastCallSucceeded = false;
   private lastCallMarkdownRejected = false;
+  private lastForumPreview = "";
+  private forumEditPending = false;
 
   constructor(
     api: Api<RawApi>, chatId: number, initialMessageId?: number,
@@ -56,6 +60,7 @@ export class Streamer {
   useAcknowledgment(messageId: number): void {
     this.messageId = messageId;
     rememberDelivery(this.chatId, messageId, this.text);
+    if (this.options.forumMode) this.scheduleForumProgress();
   }
 
   private get destination(): { message_thread_id?: number } {
@@ -94,7 +99,7 @@ export class Streamer {
           code: err?.error_code, errorType: err?.name, retryAfter, attempt });
         if (typeof retryAfter === "number") {
           // In forum mode the group API transformer already waits and retries.
-          if (this.options.bufferProgress) return null;
+          if (this.options.forumMode) return null;
           this.nextCallAt = Date.now() + (retryAfter + 1) * 1000;
           this.editInterval = Math.min(this.editInterval * 2, MAX_EDIT_INTERVAL_MS);
           continue;
@@ -123,9 +128,10 @@ export class Streamer {
     if (this.finalized) return;
     this.text += delta;
     if (this.messageId) rememberDelivery(this.chatId, this.messageId, this.text);
-    // The group-wide limiter already protects final edits. Keep intermediate
-    // deltas in memory so topic traffic cannot block another Codex turn.
-    if (this.options.bufferProgress) return;
+    if (this.options.forumMode) {
+      this.scheduleForumProgress();
+      return;
+    }
 
     // Split into multiple messages while text exceeds max.
     // Uses a while loop to handle cases where a single delta (e.g. a huge
@@ -255,6 +261,49 @@ export class Streamer {
     }, delay);
   }
 
+  private forumPreview(): string {
+    if (this.text.length <= MAX_MESSAGE_LENGTH) return this.text;
+    const prefix = "…\n";
+    const tail = this.text.slice(prefix.length - MAX_MESSAGE_LENGTH).replace(/^[\uDC00-\uDFFF]/u, "");
+    return prefix + tail;
+  }
+
+  private scheduleForumProgress(): void {
+    if (this.finalized || !this.messageId || !this.text || this.editTimer || this.forumEditPending
+        || this.forumPreview() === this.lastForumPreview) return;
+    const delay = Math.max(0, FORUM_EDIT_INTERVAL_MS - (Date.now() - this.lastEditTime));
+    this.editTimer = setTimeout(() => {
+      this.editTimer = null;
+      this.forumEditPending = true;
+      void this.enqueue(async () => {
+        try {
+          await this.flushForumProgress();
+        } finally {
+          this.forumEditPending = false;
+          this.scheduleForumProgress();
+        }
+      });
+    }, delay);
+  }
+
+  private async flushForumProgress(): Promise<void> {
+    if (this.finalized || !this.messageId) return;
+    const messageId = this.messageId;
+    const preview = this.forumPreview();
+    this.lastEditTime = Date.now();
+    try {
+      if (await tryEditForumProgress(this.api, this.chatId, messageId, preview + PROGRESS_SUFFIX)) {
+        this.lastForumPreview = preview;
+        audit("telegram.ok", { operation: "Progress edit", messageId, attempt: 0 });
+      }
+    } catch (error) {
+      this.lastForumPreview = preview;
+      const failure = error as { error_code?: number; name?: string } | null;
+      audit("telegram.error", { operation: "Progress edit", messageId,
+        code: failure?.error_code, errorType: failure?.name, attempt: 0 });
+    }
+  }
+
   /** Edit message with plain text + progress indicator (during streaming) */
   private async flushEdit(): Promise<void> {
     if (this.finalized || !this.messageId || !this.text) return;
@@ -278,7 +327,7 @@ export class Streamer {
     await this.call("Final edit", () =>
       this.api.editMessageText(this.chatId, messageId, text, { parse_mode: "Markdown" })
     );
-    if (!this.lastCallSucceeded && (!this.options.bufferProgress || this.lastCallMarkdownRejected)) {
+    if (!this.lastCallSucceeded && (!this.options.forumMode || this.lastCallMarkdownRejected)) {
       await this.call("Final edit (plain)", () =>
         this.api.editMessageText(this.chatId, messageId, text)
       );
@@ -299,7 +348,7 @@ export class Streamer {
     }
     // A transport failure can mean Telegram sent the message but lost the
     // reply. Sending new text in that case can duplicate a forum chunk.
-    if (this.options.bufferProgress && !this.lastCallMarkdownRejected) return;
+    if (this.options.forumMode && !this.lastCallMarkdownRejected) return;
     const plain = await this.call("Failed to send message", () =>
       this.sendText(content)
     );
