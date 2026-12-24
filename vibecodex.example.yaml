@@ -22,6 +22,8 @@ instances:
     bot:
       token: "987654321:ЗАМЕНИТЕ-НА-СВОЙ-ТОКЕН"
       username: ДругойБот
+      # Для входящих документов до 30 МБ см. docs/FILE_DELIVERY.md
+      # largeDocumentApiFile: /absolute/path/to/telegram-app.env
       allowedUserIds: [11111111, 22222222]
     projectPath: /home/myuser/pignity/projects
     provider: codex

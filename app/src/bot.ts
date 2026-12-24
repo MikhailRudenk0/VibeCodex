@@ -8,6 +8,7 @@ import { formatRelativeTime, type ProjectInfo } from "./projects.js";
 import { setInstanceId } from "./state.js";
 import { ProjectScope } from "./project-scope.js";
 import { sendProjectFile } from "./send-file.js";
+import { largeDocumentSource } from "./large-document.js";
 import { receiveDocument, startInboxCleanup } from "./incoming-document.js";
 import { transcribeAudio } from "./transcription.js";
 
@@ -157,6 +158,9 @@ export async function createBot(config: Config): Promise<Bot> {
     );
   });
 
+  const largeDownload = config.largeDocumentApiFile
+    ? largeDocumentSource(config.telegramBotToken, config.largeDocumentApiFile) : undefined;
+
   // /help command
   bot.command("help", async (ctx) => {
     await ctx.reply(
@@ -170,7 +174,7 @@ export async function createBot(config: Config): Promise<Bot> {
       `/projects — список проектов\n` +
       `/switch — переключить проект\n` +
       `/file <путь> — скачать файл с сервера\n\n` +
-      `Принимаю текст, голос, фото и документы до 20 МБ каждый. Можно добавить подпись к файлу.`,
+      `Принимаю текст, голос, фото и документы до ${largeDownload ? 30 : 20} МБ каждый. Можно добавить подпись к файлу.`,
       { parse_mode: "Markdown" }
     );
   });
@@ -337,7 +341,7 @@ export async function createBot(config: Config): Promise<Bot> {
   startInboxCleanup();
   bot.on("message:document", async (ctx) => {
     // Finish saving before accepting the next update. Agent turns run independently.
-    const text = await receiveDocument(ctx, config.telegramBotToken);
+    const text = await receiveDocument(ctx, config.telegramBotToken, largeDownload);
     if (!text) return;
     bridge.sendMessage(ctx.chat.id, text, undefined, ctx.message.message_thread_id).catch(async () => {
       await ctx.reply("Не удалось передать файл агенту.", {

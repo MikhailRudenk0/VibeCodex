@@ -10,6 +10,7 @@ export interface Config {
   /** Имя инстанса — оно же выбирает весь блок настроек. */
   instance: string;
   telegramBotToken: string;
+  largeDocumentApiFile?: string;
   /** Если задан, бот откажется стартовать под чужим токеном. */
   expectedUsername?: string;
   allowedUserIds: number[];
@@ -121,6 +122,11 @@ export function loadConfig(instance: string): Config {
     fail(path, instance, "bot.token не похож на токен Telegram (ожидается «123456:AA...»)");
   }
 
+  const largeDocumentApiFile = String(bot.largeDocumentApiFile ?? "").trim() || undefined;
+  if (largeDocumentApiFile && !isAbsolute(largeDocumentApiFile)) {
+    fail(path, instance, "bot.largeDocumentApiFile должен быть абсолютным путём");
+  }
+
   const projectPath = String(block.projectPath ?? "").trim();
   if (!projectPath) fail(path, instance, "не указан projectPath");
   if (!isAbsolute(projectPath)) {
@@ -137,6 +143,7 @@ export function loadConfig(instance: string): Config {
   return {
     instance,
     telegramBotToken: token,
+    largeDocumentApiFile,
     expectedUsername: bot.username ? String(bot.username).replace(/^@/, "") : undefined,
     allowedUserIds: parseAllowedUserIds(bot.allowedUserIds, path, instance),
     projectPath,

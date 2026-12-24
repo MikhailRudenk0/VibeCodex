@@ -26,6 +26,7 @@ instances:
     bot:
       token: "111111111:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
       username: AlphaBot
+      largeDocumentApiFile: /nonexistent/telegram.env
       allowedUserIds: [111, 222]
     projectPath: ${alpha}
     codex:
@@ -61,6 +62,8 @@ function expectThrow(name: string, fn: () => unknown, expectText: string) {
 console.log("1. инстанс выбирает токен и каталог одним куском");
 const a = loadConfig("alpha");
 const b = loadConfig("beta");
+check("расширенный лимит включается только для нужного бота",
+  a.largeDocumentApiFile === "/nonexistent/telegram.env" && b.largeDocumentApiFile === undefined);
 check("токены разные", a.telegramBotToken !== b.telegramBotToken);
 check("каталоги разные", a.projectPath !== b.projectPath);
 check("alpha → свой каталог", a.projectPath === alpha, a.projectPath);

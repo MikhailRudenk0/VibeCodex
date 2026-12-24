@@ -1,5 +1,21 @@
 # Changelog
 
+## 2026-12-24T16:42:47+01:00 — Accept Telegram documents through 30 MiB
+
+- Added optional MTProto downloads for incoming documents above the cloud
+  Bot API limit in `app/src/large-document.ts`, `scripts/large_document.py`,
+  the incoming document handler, config and bot help. Enabled for projects
+  only. See [file handling](docs/FILE_DELIVERY.md) for setup and limits.
+- A separate, identity-checked bot session with updates disabled streamed a
+  temporary Telegram file of exactly 31,457,280 synthetic bytes. Every byte
+  matched. No Telegram message was sent. The test used a Bot API-compatible
+  ID constructed from that media, so real inbound chat delivery still needs
+  verification after the deferred restart.
+- TypeScript, nine offline TypeScript scripts and eight Python tests passed
+  in an isolated copy of the staged source. Coverage includes both limits,
+  one byte over, missing sizes, stale references, mismatched messages,
+  cleanup, credentials isolation by configuration and existing delivery paths.
+
 ## 2026-12-24T16:33:46+01:00 — Receive Telegram documents and preserve pending messages
 
 - Added authenticated document handling in `app/src/bot.ts`, private storage

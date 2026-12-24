@@ -207,7 +207,7 @@ Single process. ~300 lines of TypeScript. No moving parts.
 | `/status`   | Show current project, session, model, and effort info          |
 | `/file`     | Download a file from the server to Telegram                    |
 
-You can send text, photos, and [documents](docs/FILE_DELIVERY.md) up to 20 MB each. Add a caption to tell the agent what to do with a file.
+You can send text, photos, and [documents](docs/FILE_DELIVERY.md) up to 20 MB each (30 MB with the optional MTProto downloader). Add a caption to tell the agent what to do with a file.
 
 ## How It Works
 

@@ -2,14 +2,15 @@ import { randomUUID } from "node:crypto";
 import { lstat, mkdir, open, readdir, unlink } from "node:fs/promises";
 import { extname, join } from "node:path";
 import type { Filter, Context } from "grammy";
+import type { LargeDownload } from "./large-document.js";
 import { audit } from "./audit.js";
 import { instancePath } from "./state.js";
 
 const MiB = 1024 * 1024;
-const MAX_FILE = 20 * MiB;
+const CLOUD_LIMIT = 20 * MiB;
+const LARGE_LIMIT = 30 * MiB;
 const MAX_STORAGE = 512 * MiB;
 const RETENTION = 7 * 24 * 60 * 60 * 1000;
-const TOO_LARGE = "Файл больше 20 МБ. Раздели его на части и пришли их отдельно.";
 const FULL = "Хранилище вложений заполнено. Не удалось принять файл.";
 class UploadError extends Error {}
 
@@ -44,51 +45,69 @@ export function startInboxCleanup() {
 
 type DocumentContext = Filter<Context, "message:document">;
 
-async function download(ctx: DocumentContext, token: string) {
+async function* cloudDownload(token: string, path: string) {
+  const url = `https://api.telegram.org/file/bot${token}/${path}`;
+  const response = await fetch(url, { signal: AbortSignal.timeout(60_000), redirect: "error" });
+  if (!response.ok || !response.body) {
+    await response.body?.cancel();
+    throw new Error("Download failed");
+  }
+  yield* response.body;
+}
+
+async function download(ctx: DocumentContext, token: string, large?: LargeDownload) {
   const doc = ctx.message.document;
-  if ((doc.file_size ?? 0) > MAX_FILE) throw new UploadError(TOO_LARGE);
-  const file = await ctx.api.getFile(doc.file_id).catch((err) => {
-    if (/file is too big/i.test(err.description ?? "")) throw new UploadError(TOO_LARGE);
-    throw err;
-  });
-  if (!file.file_path) throw new Error("Missing file path");
+  const maxFile = large ? LARGE_LIMIT : CLOUD_LIMIT;
+  const tooLarge = new UploadError(`Файл больше ${maxFile / MiB} МБ. Раздели его на части и пришли их отдельно.`);
+  if ((doc.file_size ?? 0) > maxFile) throw tooLarge;
   const inbox = await inspectInbox();
   const checkSize = (size: number) => {
-    if (size > MAX_FILE) throw new UploadError(TOO_LARGE);
+    if (size > maxFile) throw tooLarge;
     if (inbox.count >= 1024 || inbox.bytes + size > MAX_STORAGE) throw new UploadError(FULL);
   };
-  checkSize(file.file_size ?? doc.file_size ?? 0);
-  const ext = extname(doc.file_name ?? file.file_path).toLowerCase();
+  checkSize(doc.file_size ?? 0);
+  // Size may be absent from an update, so handle the cloud error too.
+  const file = (doc.file_size ?? 0) > CLOUD_LIMIT ? null :
+    await ctx.api.getFile(doc.file_id).catch((err) => {
+      if (!/file is too big/i.test(err.description ?? "")) throw err;
+      if (!large) throw tooLarge;
+      return null;
+    });
+  checkSize(file?.file_size ?? 0);
+  const viaMTProto = !file || (file.file_size ?? 0) > CLOUD_LIMIT;
+  let source: AsyncIterable<Uint8Array>;
+  if (viaMTProto) {
+    if (!large) throw tooLarge;
+    source = large(ctx);
+  } else {
+    if (!file?.file_path) throw new Error("Missing file path");
+    source = cloudDownload(token, file.file_path);
+  }
+  const ext = extname(doc.file_name ?? file?.file_path ?? "").toLowerCase();
   const path = join(inbox.dir, randomUUID() + (/^\.[a-z0-9]{1,12}$/.test(ext) ? ext : ""));
   const handle = await open(path, "wx", 0o600);
   let size = 0;
   try {
     try {
-      const url = `https://api.telegram.org/file/bot${token}/${file.file_path}`;
-      const response = await fetch(url, { signal: AbortSignal.timeout(60_000), redirect: "error" });
-      if (!response.ok || !response.body) {
-        await response.body?.cancel();
-        throw new Error("Download failed");
-      }
-      for await (const chunk of response.body) {
+      for await (const chunk of source) {
         size += chunk.byteLength;
         checkSize(size);
         await handle.writeFile(chunk);
       }
-      if (!size || [doc.file_size, file.file_size].some(n => n !== undefined && n !== size))
+      if (!size || [doc.file_size, file?.file_size].some(n => n !== undefined && n !== size))
         throw new Error("Incomplete document");
     } finally { await handle.close(); }
   } catch (err) {
     await unlink(path).catch(() => audit("document.cleanup_failed"));
     throw err;
   }
-  return { path, size };
+  return { path, size, viaMTProto };
 }
 
-export async function receiveDocument(ctx: DocumentContext, token: string): Promise<string | undefined> {
+export async function receiveDocument(ctx: DocumentContext, token: string, large?: LargeDownload): Promise<string | undefined> {
   try {
-    const { path, size } = await download(ctx, token);
-    audit("document.saved", { bytes: size });
+    const { path, size, viaMTProto } = await download(ctx, token, large);
+    audit("document.saved", { bytes: size, viaMTProto });
     const name = ctx.message.document.file_name?.slice(0, 255);
     const attachment = JSON.stringify({ path, name, bytes: size });
     return [
