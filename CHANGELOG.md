@@ -1,5 +1,21 @@
 # Changelog
 
+## 2026-12-24T16:33:46+01:00 — Receive Telegram documents and preserve pending messages
+
+- Added authenticated document handling in `app/src/bot.ts`, private storage
+  and bounded downloads in `incoming-document.ts`, and per-instance paths in
+  `state.ts`. See [file handling](docs/FILE_DELIVERY.md) for limits and cleanup.
+- Both bridges use `message-queue.ts` to preserve uploads and follow-up
+  instructions. The old single slot lost three of five inputs in the
+  regression. The new queue delivered all five, including the final text.
+- TypeScript and ten offline scripts passed locally. The staged code also
+  passed TypeScript and eight offline scripts in isolation, including
+  `incoming-document`, `incoming-queue`, config, delivery, delivery-switch,
+  gateway, dynamic tool protocol and streamer race (50 ms test interval).
+  The two local recovery scripts and unrelated working edits remain separate.
+- Requires a deferred restart of the projects instance after the current
+  reply. Telegram and model calls were mocked. Live receipt remains unverified.
+
 ## 2026-11-22T19:09:26+01:00 — Restore file delivery after returning to a project
 
 - Reproduced the user's failure with a real installed app-server: a file

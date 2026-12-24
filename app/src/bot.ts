@@ -8,6 +8,7 @@ import { formatRelativeTime, type ProjectInfo } from "./projects.js";
 import { setInstanceId } from "./state.js";
 import { ProjectScope } from "./project-scope.js";
 import { sendProjectFile } from "./send-file.js";
+import { receiveDocument, startInboxCleanup } from "./incoming-document.js";
 import { transcribeAudio } from "./transcription.js";
 
 /**
@@ -169,7 +170,7 @@ export async function createBot(config: Config): Promise<Bot> {
       `/projects — список проектов\n` +
       `/switch — переключить проект\n` +
       `/file <путь> — скачать файл с сервера\n\n` +
-      `Поддерживает: текст, голос, фото. Файлы можно попросить обычным сообщением — бот прикрепит их к чату.`,
+      `Принимаю текст, голос, фото и документы до 20 МБ каждый. Можно добавить подпись к файлу.`,
       { parse_mode: "Markdown" }
     );
   });
@@ -330,6 +331,18 @@ export async function createBot(config: Config): Promise<Bot> {
       : "Starting fresh session.";
     await ctx.editMessageText(`Switched to **${name}**\n\`${projectPath}\`\n\n${sessionNote}`, {
       parse_mode: "Markdown",
+    });
+  });
+
+  startInboxCleanup();
+  bot.on("message:document", async (ctx) => {
+    // Finish saving before accepting the next update. Agent turns run independently.
+    const text = await receiveDocument(ctx, config.telegramBotToken);
+    if (!text) return;
+    bridge.sendMessage(ctx.chat.id, text, undefined, ctx.message.message_thread_id).catch(async () => {
+      await ctx.reply("Не удалось передать файл агенту.", {
+        message_thread_id: ctx.message.message_thread_id,
+      }).catch(() => {});
     });
   });
 

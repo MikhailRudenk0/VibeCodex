@@ -18,6 +18,10 @@ export function stateDir(): string {
 }
 
 /** Считается при каждом вызове, чтобы тесты могли переопределить каталог после импорта. */
+export function instancePath(kind: string): string {
+  return join(stateDir(), `${kind}-${instanceId}`);
+}
+
 export function stateFile(kind: string): string {
-  return join(stateDir(), `${kind}-${instanceId}.json`);
+  return instancePath(kind) + ".json";
 }

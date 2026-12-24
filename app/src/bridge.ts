@@ -1,18 +1,12 @@
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import type { ModelInfo, EffortLevel } from "@anthropic-ai/claude-agent-sdk";
+import { MessageQueue } from "./message-queue.js";
 import type { Api, RawApi } from "grammy";
 import { writeFile, readFile, mkdir } from "fs/promises";
 import { join } from "path";
 import { Streamer } from "./streamer.js";
 import { findLatestSessionId, listProjects, type ProjectInfo } from "./projects.js";
 import { stateDir, stateFile } from "./state.js";
-
-
-interface QueuedMessage {
-  chatId: number;
-  text: string;
-  images?: { data: string; mediaType: string }[];
-}
 
 export type { ModelInfo, EffortLevel };
 
@@ -23,10 +17,11 @@ export class Bridge {
   effort: EffortLevel | undefined;
   private cachedModels: ModelInfo[] = [];
   private isProcessing = false;
+  get busy(): boolean { return this.isProcessing; }
   private api: Api<RawApi>;
   private currentQuery: ReturnType<typeof query> | null = null;
   private currentStreamer: Streamer | null = null;
-  private pendingMessage: QueuedMessage | null = null;
+  private readonly pending = new MessageQueue();
 
   constructor(api: Api<RawApi>, projectPath?: string) {
     this.api = api;
@@ -163,38 +158,29 @@ export class Bridge {
   }
 
   async stop(): Promise<boolean> {
-    if (!this.currentQuery || !this.isProcessing) return false;
+    const query = this.currentQuery, streamer = this.currentStreamer;
+    if (!query || !this.isProcessing) return false;
     try {
-      await this.currentQuery.interrupt();
+      await query.interrupt();
     } catch {
       // interrupt may throw if already finished
     }
-    if (this.currentStreamer) {
-      await this.currentStreamer.append("\n\n⛔ Остановлено");
-      await this.currentStreamer.finalize();
+    // The interrupted query may already have handed off to the next message.
+    if (streamer && this.currentQuery === query) {
+      await streamer.append("\n\n⛔ Остановлено");
+      await streamer.finalize();
     }
-    this.currentQuery = null;
-    this.currentStreamer = null;
-    this.isProcessing = false;
     return true;
   }
 
   async sendMessage(
     chatId: number,
     text: string,
-    images?: { data: string; mediaType: string }[]
+    images?: { data: string; mediaType: string }[],
+    messageThreadId?: number
   ): Promise<void> {
     if (this.isProcessing) {
-      // Queue the message — only keep the latest one (newer replaces older)
-      const hadPending = this.pendingMessage !== null;
-      this.pendingMessage = { chatId, text, images };
-      await this.api.sendMessage(
-        chatId,
-        hadPending
-          ? "⏳ Заменил предыдущее ожидающее сообщение. Приступлю, когда закончу текущее."
-          : "⏳ Принял. Приступлю, когда закончу текущее."
-      );
-      return;
+      return this.pending.enqueue(this.api, { chatId, text, images, messageThreadId });
     }
 
     this.isProcessing = true;
@@ -204,7 +190,7 @@ export class Bridge {
     // edits THIS message in place as the answer streams in (no extra clutter).
     let ackMessageId: number | undefined;
     try {
-      const ack = await this.api.sendMessage(chatId, "⏳ Взял в работу…");
+      const ack = await this.api.sendMessage(chatId, "⏳ Взял в работу…", { message_thread_id: messageThreadId });
       ackMessageId = ack.message_id;
     } catch {
       // If the ack fails, the streamer just sends its own first message.
@@ -318,10 +304,9 @@ export class Bridge {
       this.isProcessing = false;
 
       // Process queued message if any
-      const next = this.pendingMessage;
+      const next = this.pending.shift();
       if (next) {
-        this.pendingMessage = null;
-        this.sendMessage(next.chatId, next.text, next.images).catch((err) => {
+        this.sendMessage(next.chatId, next.text, next.images, next.messageThreadId).catch((err) => {
           console.error("Queued sendMessage error:", err);
         });
       }

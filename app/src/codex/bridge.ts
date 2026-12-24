@@ -1,4 +1,5 @@
 import { audit } from "../audit.js";
+import { MessageQueue } from "../message-queue.js";
 import type { Api, RawApi } from "grammy";
 import { writeFile, readFile, mkdir, unlink } from "fs/promises";
 import { existsSync } from "fs";
@@ -33,13 +34,6 @@ export interface CodexBridgeOptions {
   toolNotices?: boolean;
   allowedProjectRoot?: string;
   fileDeliveryMcp?: boolean;
-}
-
-interface QueuedMessage {
-  chatId: number;
-  text: string;
-  images?: { data: string; mediaType: string }[];
-  messageThreadId?: number;
 }
 
 interface SavedState {
@@ -79,7 +73,7 @@ export class CodexBridge {
   private cachedModels: ModelChoice[] = [];
   private modelEfforts = new Map<string, string[]>();
   private isProcessing = false;
-  private pendingMessage: QueuedMessage | null = null;
+  private readonly pending = new MessageQueue();
 
   private currentStreamer: Streamer | null = null;
   private currentTurnId: string | undefined;
@@ -331,16 +325,7 @@ export class CodexBridge {
     messageThreadId?: number
   ): Promise<void> {
     if (this.isProcessing) {
-      const hadPending = this.pendingMessage !== null;
-      audit("turn.queued", { chatId, replaced: hadPending });
-      this.pendingMessage = { chatId, text, images, messageThreadId };
-      await this.api.sendMessage(
-        chatId,
-        hadPending
-          ? "⏳ Заменил предыдущее ожидающее сообщение. Приступлю, когда закончу текущее."
-          : "⏳ Принял. Приступлю, когда закончу текущее."
-      );
-      return;
+      return this.pending.enqueue(this.api, { chatId, text, images, messageThreadId });
     }
 
     this.prepareFileConnection(chatId, messageThreadId);
@@ -357,7 +342,7 @@ export class CodexBridge {
 
     let ackMessageId: number | undefined;
     try {
-      const ack = await this.api.sendMessage(chatId, "⏳ Взял в работу…");
+      const ack = await this.api.sendMessage(chatId, "⏳ Взял в работу…", { message_thread_id: messageThreadId });
       ackMessageId = ack.message_id;
     } catch {
       // Streamer sends its own first message if the ack failed.
@@ -424,12 +409,11 @@ export class CodexBridge {
       this.currentTurnId = undefined;
       this.activeDelivery?.controller.abort();
       this.activeDelivery = null;
-      this.isProcessing = false;
       for (const path of tempImages) await unlink(path).catch(() => {});
+      this.isProcessing = false;
 
-      const next = this.pendingMessage;
+      const next = this.pending.shift();
       if (next) {
-        this.pendingMessage = null;
         this.sendMessage(next.chatId, next.text, next.images, next.messageThreadId).catch((err) => {
           console.error("Queued sendMessage error:", err);
         });
